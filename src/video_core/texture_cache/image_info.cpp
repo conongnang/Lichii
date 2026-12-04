@@ -59,9 +59,15 @@ bool IsBlockCompressed(PixelFormat format) {
 
 } // namespace
 
-bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config) {
+bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config, bool any_format) {
     if (config.load_store_hint == 0 || !config.IsBlockLinear() || info.maxwell_gob_layout ||
-        info.num_samples != 1 || config.BaseLayer() != 0) {
+        info.num_samples != 1) {
+        return false;
+    }
+    if (any_format) {
+        return true;
+    }
+    if (config.BaseLayer() != 0) {
         return false;
     }
     if (info.type == ImageType::e3D) {

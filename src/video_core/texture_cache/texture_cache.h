@@ -56,8 +56,15 @@ namespace VideoCommon {
 
 inline constexpr u64 DkbProgramId = 0x040074A01BF12000ULL;
 
+inline constexpr u64 TotkNs2eProgramId = 0x0400F2C0115B6001ULL;
+
 [[nodiscard]] inline bool UsesXenobladeLutLayout(u64 program_id) {
     return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL;
+}
+
+/// Titles whose hinted textures (header word 2 bit 24) hold texels in the Maxwell GOB order.
+[[nodiscard]] inline bool UsesHintedMaxwellGob(u64 program_id) {
+    return UsesXenobladeLutLayout(program_id) || program_id == TotkNs2eProgramId;
 }
 
 /// EDEN_NATIVE_DRAW_DIAGNOSTICS is read once: getenv scans the whole environment block on Windows.
@@ -3496,6 +3503,29 @@ bool TextureCache<P>::IsRegionGpuModified(DAddr addr, size_t size) {
 }
 
 template <class P>
+bool TextureCache<P>::UsesMaxwellGobLayoutAt(GPUVAddr gpu_addr) {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::UsesMaxwellGobLayoutAt");
+    if (!gpu_memory->UsesNativeTiling() || !UsesHintedMaxwellGob(Settings::GetCurrentProgramID())) {
+        return false;
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return false;
+    }
+    bool maxwell = false;
+    bool native_written = false;
+    ForEachImageInRegion(*cpu_addr, 1, [&](ImageId, ImageBase& image) {
+        if (image.info.maxwell_gob_layout) {
+            maxwell = true;
+        } else if (True(image.flags & ImageFlagBits::GpuModified)) {
+            native_written = true;
+        }
+        return native_written;
+    });
+    return maxwell && !native_written;
+}
+
+template <class P>
 std::pair<typename TextureCache<P>::Image*, BufferImageCopy> TextureCache<P>::DmaBufferImageCopy(
     const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& buffer_operand,
     const Tegra::DMA::ImageOperand& image_operand, ImageId image_id, bool modifies_image) {
@@ -4202,9 +4232,24 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config, bool& r
     const u64 layer_offset = u64{config.BaseLayer()} * info.layer_stride;
     const GPUVAddr image_gpu_addr = config.Address() - layer_offset;
     ImageId image_id{};
-    const bool xenoblade_gob =
-        native && UsesXenobladeLutLayout(Settings::GetCurrentProgramID()) &&
-        IsMaxwellGobUpload(info, config);
+    const u64 program_id = Settings::GetCurrentProgramID();
+    const bool any_format = program_id == TotkNs2eProgramId;
+    bool xenoblade_gob = native && UsesHintedMaxwellGob(program_id) &&
+                         IsMaxwellGobUpload(info, config, any_format);
+    if (xenoblade_gob && any_format) {
+        // TotK samples its render targets (shadow cascades, lighting buffers) through hinted
+        // headers too, often in another format than they were drawn in. Memory a native image
+        // was GPU-written in holds that image's order: the regular lookup aliases it.
+        const size_t size = CalculateGuestSizeInBytes(info);
+        if (const std::optional<DAddr> cpu_addr = ImageCpuAddress(image_gpu_addr, size)) {
+            ForEachImageInRegion(*cpu_addr, size, [&](ImageId, ImageBase& existing) {
+                if (existing.info.native_tiling && True(existing.flags & ImageFlagBits::GpuModified)) {
+                    xenoblade_gob = false;
+                }
+                return !xenoblade_gob;
+            });
+        }
+    }
     if (xenoblade_gob) {
         if (const ImageId native_id = FindImage(info, image_gpu_addr, RelaxedOptions{}); native_id) {
             const ImageBase& image = slot_images[native_id];
@@ -6130,7 +6175,7 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     image.storage_written_levels = 0;
     SetModificationTick(slot_images, image, ++modification_tick);
     if (image.overlapping_images.empty() ||
-        !UsesXenobladeLutLayout(Settings::GetCurrentProgramID())) {
+        !UsesHintedMaxwellGob(Settings::GetCurrentProgramID())) {
         return;
     }
     for (ImageId other_id : image.overlapping_images) {
