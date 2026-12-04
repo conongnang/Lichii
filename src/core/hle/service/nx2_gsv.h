@@ -40,6 +40,7 @@
 #include "core/core.h"
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/device_memory.h"
+#include "core/hardware_properties.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "core/frontend/emu_window.h"
@@ -1985,6 +1986,15 @@ inline u32 Nx2VsyncRateHz(bool online_locked) {
                        : (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
 }
 
+/// TotK's Switch 2 Edition asks for swap interval 2 once a frame, its present included, takes
+/// about 16 ms, and waits for its buffers' release fences outside that time. Held in the present
+/// until its deadline, it measured every frame at 33 ms and stayed at 30 fps: its presents return
+/// at once and the release fence paces it, as on the console. It doesn't start frames on the vsync
+/// event either.
+inline bool Nx2ReleasePaced(u64 program_id) {
+    return program_id == 0x0400F2C0115B6001ULL;
+}
+
 class INx2Vi2Session final : public ServiceFramework<INx2Vi2Session> {
 public:
     explicit INx2Vi2Session(Core::System& system_, std::shared_ptr<Nx2NativeObjects> objects_)
@@ -2119,8 +2129,10 @@ private:
         constexpr u64 SplatoonRaidersProgramId = 0x0400380020056000ULL;
         int frames_ahead = frames_ahead_setting;
         const u64 app_program_id = system.GetApplicationProcessProgramID();
+        const bool release_paced = Nx2ReleasePaced(app_program_id);
         if (frames_ahead == -1 &&
-            (app_program_id == DonkeyKongBananzaProgramId || app_program_id == SplatoonRaidersProgramId)) {
+            (app_program_id == DonkeyKongBananzaProgramId || app_program_id == SplatoonRaidersProgramId ||
+             release_paced)) {
             frames_ahead = 0;
         } else if (frames_ahead == -1 && app_program_id == OcarinaOfTimeProgramId) {
             frames_ahead = 1;
@@ -2168,16 +2180,18 @@ private:
         const auto pacing = PresentInterval(w[12], ctx.GetThread().GetOwnerProcess());
         // With this frame's fence reached, return before its deadline and release the buffer
         // through a fence instead. Not on a wait that can return with the frame unfinished, and
-        // not with timestamp recorders, which record after the pacing as before. Single-core
-        // keeps the blocking path and its tick-based speed limiter.
+        // not with timestamp recorders, which record after the pacing as before (a release-paced
+        // title records the release's deadline instead). Single-core keeps the blocking path and
+        // its tick-based speed limiter.
         const bool queueable =
-            system.IsMulticore() && frames_ahead == 0 && (w[18] & 0xf) == 0 &&
+            system.IsMulticore() && frames_ahead == 0 && (release_paced || (w[18] & 0xf) == 0) &&
             (~w[22] >= 192 ||
              system.Host1x().GetSyncpointManager().IsReadyGuest(~w[22], w[24]));
         std::optional<Nx2PresentReleases::Release> release;
         std::chrono::steady_clock::time_point hold_until{};
+        std::chrono::nanoseconds display_wait{};
         if (queueable) {
-            release = QueueRelease(pacing, hold_until);
+            release = QueueRelease(pacing, !release_paced, hold_until, display_wait);
         }
         if (!Composite(w[5], ~w[22], w[24], w[7], w[8],
                        release ? release->on_composited : std::function<void()>{}) &&
@@ -2193,7 +2207,13 @@ private:
         }
         const auto paced = std::chrono::steady_clock::now();
         if (const u32 recorder = w[18] & 0xf; recorder != 0) {
-            m_recorded_ticks[recorder - 1] = system.CoreTiming().GetClockTicks();
+            // A queued present is shown when its release is due, not when it returns.
+            const u64 shown_in = release ? static_cast<u64>((std::max)(
+                                               display_wait.count() - (paced - waited).count(),
+                                               std::chrono::nanoseconds::rep{0})) *
+                                               Core::Hardware::CNTFREQ / 1'000'000'000ULL
+                                         : 0;
+            m_recorded_ticks[recorder - 1] = system.CoreTiming().GetClockTicks() + shown_in;
         }
         if (const auto* const process = system.ApplicationProcess(); process != nullptr) {
             UpdateFrameInterval(*process, entered);
@@ -2283,14 +2303,15 @@ private:
 
     /**
      * Queues this present's release fence in place of holding it until its deadline: the buffer is
-     * released once the deadline has passed and the renderer composited it. A present still holds
-     * until the previous release's deadline (`hold_until`), so a game cycling any number of buffer
-     * slots stays at most one frame ahead of the pacing. Returns nothing to keep the blocking
+     * released once the deadline has passed and the renderer composited it. With `hold`, a present
+     * still holds until the previous release's deadline (`hold_until`), so a game cycling any number
+     * of buffer slots stays at most one frame ahead of the pacing. `display_wait` is the time
+     * until this release's deadline. Returns nothing to keep the blocking
      * path: under #2178's cap, which holds every present, or when no release can be queued.
      */
     std::optional<Nx2PresentReleases::Release> QueueRelease(
-        const std::optional<PresentPacing>& pacing,
-        std::chrono::steady_clock::time_point& hold_until) {
+        const std::optional<PresentPacing>& pacing, bool hold,
+        std::chrono::steady_clock::time_point& hold_until, std::chrono::nanoseconds& display_wait) {
         if (pacing && pacing->capped) {
             return std::nullopt;
         }
@@ -2311,7 +2332,8 @@ private:
                     m_release_module->GetContainer().GetSyncpointManager().FreeSyncpoint(id);
                 });
         }
-        hold_until = std::chrono::steady_clock::now() + m_releases->RunAhead();
+        hold_until = std::chrono::steady_clock::now() +
+                     (hold ? m_releases->RunAhead() : std::chrono::nanoseconds{0});
         // Deadlines keep the pacer's interval and catch-up; CoreTiming has another epoch, so the
         // queue gets the time left.
         Nx2PresentPacer pacer{m_present_pacer};
@@ -2325,6 +2347,7 @@ private:
         }
         auto release = m_releases->Queue(wait);
         if (release) {
+            display_wait = wait;
             m_present_pacer = pacer;
             if (Common::DkbFrameTrace::Enabled()) {
                 m_frame_trace.deadline_reset = reset;
@@ -2675,6 +2698,9 @@ private:
         // its swap interval here as well kept it at 60 fps (interval 2 of a 120 Hz event). Only an
         // explicit FPS limit still applies then.
         const bool timer_paced = Nx2VsyncRateHz(online_locked) != 60;
+        // A release-paced title doesn't start its frames on the event: hold it to the event's rate.
+        const bool event_rate =
+            timer_paced && Nx2ReleasePaced(system.GetApplicationProcessProgramID());
         const bool limit_enabled = !timer_paced && Settings::SpeedLimitEnabled();
         const u32 speed = limit_enabled ? Settings::SpeedLimit() : 0;
         const bool speed_limited = speed != 0;
@@ -2686,7 +2712,7 @@ private:
                      "limit: presents are held to {} fps, the most its frame step patch is made for",
                      unpaced_cap);
         }
-        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0) {
+        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0 && !event_rate) {
             Tegra::g_nx2_guest_frame_interval_ns.store(0, std::memory_order_relaxed);
             return std::nullopt;
         }
@@ -2696,8 +2722,9 @@ private:
                      m_presents, swap_interval, refresh_rate, fps_limit, timing);
         }
         const auto vblank_interval =
-            timer_paced ? std::chrono::nanoseconds{0}
-                        : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
+            event_rate    ? std::chrono::nanoseconds{1'000'000'000LL / Nx2VsyncRateHz(online_locked)}
+            : timer_paced ? std::chrono::nanoseconds{0}
+                          : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
                                                    refresh_rate /
                                                    (speed_limited ? speed : 100)};
         const auto interval = unpaced_cap != 0
