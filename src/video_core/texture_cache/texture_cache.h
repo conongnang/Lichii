@@ -3513,15 +3513,22 @@ bool TextureCache<P>::UsesMaxwellGobLayoutAt(GPUVAddr gpu_addr) {
         return false;
     }
     bool maxwell = false;
+    bool native = false;
     bool native_written = false;
     ForEachImageInRegion(*cpu_addr, 1, [&](ImageId, ImageBase& image) {
         if (image.info.maxwell_gob_layout) {
             maxwell = true;
-        } else if (True(image.flags & ImageFlagBits::GpuModified)) {
-            native_written = true;
+        } else {
+            native = true;
+            native_written |= True(image.flags & ImageFlagBits::GpuModified);
         }
         return native_written;
     });
+    if (!maxwell && !native) {
+        // TotK's hinted textures all take the Maxwell order, so memory no image covers yet is
+        // written in the order its first hinted upload will read.
+        return Settings::GetCurrentProgramID() == TotkNs2eProgramId;
+    }
     return maxwell && !native_written;
 }
 

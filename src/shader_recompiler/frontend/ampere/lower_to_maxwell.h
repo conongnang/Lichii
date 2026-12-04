@@ -3023,7 +3023,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // General form: gather the native operand list (array index first, coordinates,
             // then LOD/bias and the depth reference) into Maxwell TEX's coordinate and meta
             // registers, sample into scratch and copy the packed components out. Native packs
-            // up to four values as halves of Ra and Rb (1+1, 2+1, 2+2), five or more as 4+n.
+            // up to four values as halves of Ra and Rb (1+1, 2+1, 2+2); five or more can't be
+            // halved (Mesa NAK's try_scalarize_tex), so the array index and coordinates keep Ra and
+            // the rest (handle, LOD, offsets, reference) is in Rb, as NAK's src0 and src1.
             const auto general_tex = [&]() -> bool {
                 constexpr std::array<u32, 8> coordinate_count{1, 2, 3, 3, 2, 3, 0, 4};
                 constexpr std::array<u32, 8> maxwell_type{0, 2, 4, 6, 1, 3, 0, 7};
@@ -3046,14 +3048,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 const u32 count = coordinates + handle_slot + (has_lod ? 1 : 0) + (offsets ? 1 : 0) +
                                   (depth_compare ? 1 : 0);
                 // Unpacked 0x361 (bit 60 clear): Ra holds the coordinates, Rb the handle and the rest.
-                // A depth compare with a LOD and five values or more keeps its coordinates in Ra
-                // too, the LOD and the reference in Rb: TotK's sun shadow compares,
-                // TEX.LL.DC.ARRAY_2D (layer, x, y | LOD, reference), otherwise read the register
-                // after y as the LOD and the LOD as the reference, and every compare passed.
-                const bool dc_keeps_a = depth_compare && has_lod && count > 4;
+                // Packed as four and the rest, TotK's sun shadow compares, TEX.LL.DC.ARRAY_2D
+                // (layer, x, y | LOD, reference), read the register after y as the LOD and the LOD
+                // as the reference, and every compare passed.
                 const u32 in_a = opcode == 0x361 && !insn.Bits(60, 1) ? coordinates
-                               : count <= 4 ? (count + 1) / 2
-                               : opcode == 0x361 || dc_keeps_a ? coordinates : 4;
+                               : count <= 4 ? (count + 1) / 2 : coordinates;
                 const auto value = [&](u32 i) -> u32 {
                     if (i < in_a) return source_a == 255 ? 255U : source_a + i;
                     return source_b == 255 ? 255U : source_b + (i - in_a);

@@ -204,15 +204,6 @@ TEST_CASE("Ampere double multiply lowers register operands", "[video_core][amper
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{absolute_a, EXIT})));
 }
 
-/// BRA (unconditional) from `index` to `target`, both instruction indices.
-Instruction Branch(s64 index, s64 target) {
-    const u64 relative = static_cast<u64>((target - index - 1) * 16);
-    return Instruction{{0x00007947, static_cast<u32>(relative),
-                        0x03800000U | static_cast<u32>((relative >> 32) & 0x3ffff), 0}};
-}
-
-/// Checks capture termination at closing self-branches and preserves paths with reachable code or
-/// calls.
 TEST_CASE("Ampere double fused multiply-add lowers register operands", "[video_core][ampere]") {
     // DFMA R26, R34, R26, R12, from TotK's cutscene video network.
     for (const u32 rounding : {0U, 1U, 2U, 3U}) {
@@ -1134,7 +1125,7 @@ TEST_CASE("Ampere ATOMS.CAS returns the old word and scales its address", "[vide
 }
 } // namespace
 
-TEST_CASE("Ampere TEX.LL.DC with five values reads its LOD and reference from Rb",
+TEST_CASE("Ampere TEX with five values keeps its coordinates in Ra",
           "[video_core][ampere]") {
     // Native TEX (0xb60, PT): Rd R0, Ra, Rb, descriptor word 0x10 of buffer 2, mask R.
     const auto tex = [](u32 a, u32 b, u32 dimension, bool offsets, bool dc, u32 lod) {
@@ -1162,8 +1153,10 @@ TEST_CASE("Ampere TEX.LL.DC with five values reads its LOD and reference from Rb
     REQUIRE(static_cast<bool>(flat));
     CHECK((has(flat, mov(250, 4)) && has(flat, mov(251, 5)) && has(flat, mov(246, 8)) &&
            has(flat, mov(247, 9))));
-    // TEX.LL.ARRAY_2D with offsets and no compare keeps the four-and-one packing.
+    // TEX.LL.ARRAY_2D with offsets and no compare: (layer, x, y | LOD, offsets) as well.
     const auto offset = LowerToMaxwell(std::array{tex(4, 8, 5, true, false, 3), EXIT});
     REQUIRE(static_cast<bool>(offset));
-    CHECK((has(offset, mov(246, 7)) && has(offset, mov(247, 8))));
+    CHECK((has(offset, mov(250, 4)) && has(offset, mov(251, 5)) && has(offset, mov(252, 6))));
+    CHECK((has(offset, mov(246, 8)) && has(offset, mov(247, 9))));
+    CHECK_FALSE(has(offset, mov(246, 7)));
 }

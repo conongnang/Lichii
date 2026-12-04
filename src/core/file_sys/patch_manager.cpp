@@ -1659,6 +1659,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             std::memcpy(out.data() + sizeof(Loader::NSOHeader) + record.module_offset,
                         record.bytes.data(), record.bytes.size());
         }
+        size_t hooks_left_out = 0;
         for (const auto& hook : patch.hooks) {
             const auto& text = header.segments[0];
             const u64 text_end = u64{text.location} + text.size;
@@ -1701,6 +1702,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             if (problem != nullptr) {
                 LOG_WARNING(Loader, "    - \"{}\" leaves out its {} hook in {}+{:#x}: {}",
                             patch.name, hook.name, name, hook.function_offset, problem);
+                ++hooks_left_out;
                 continue;
             }
             const auto branch = [](u64 from, u64 to) {
@@ -1723,8 +1725,13 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         if (!patch.replaces.empty()) {
             replaced.push_back(patch.replaces);
         }
-        if (patch.unlocks_frame_rate && frame_rate_unlocked != nullptr) {
+        // A frame-rate unlock whose hooks are not all in keeps the game's own step, and its
+        // console frame rate with it.
+        if (patch.unlocks_frame_rate && hooks_left_out == 0 && frame_rate_unlocked != nullptr) {
             *frame_rate_unlocked = true;
+        } else if (patch.unlocks_frame_rate && hooks_left_out != 0) {
+            LOG_WARNING(Loader, "    - \"{}\" leaves the frame rate locked: {} of its hooks left out",
+                        patch.name, hooks_left_out);
         }
         if (patch.dlss_quality) {
             Settings::SetAppliedOcarinaRenderScale(patch.dlss_quality);
